@@ -1,0 +1,36 @@
+# Claude artifacts
+docs/
+CLAUDE.md
+.claude/
+
+# Git worktrees
+.worktrees/
+
+# Build artifacts
+.build/
+build/
+DerivedData/
+tools/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Dependencies and Python caches
+node_modules/
+__pycache__/
+*.pyc
+
+# Environment files
+.env
+
+# Tests
+FineTuneUITests/
+__Snapshots__/
+
+# macOS and editors
+.DS_Store
+*.swp
+
+# Local development tooling
+.mcp.json
+.xcodebuildmcp/
+launch-team.sh
