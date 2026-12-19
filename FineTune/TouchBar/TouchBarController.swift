@@ -6,6 +6,8 @@ private extension NSTouchBarItem.Identifier {
     static let fineTuneTray = NSTouchBarItem.Identifier("com.finetuneapp.FineTune.touchbar.tray")
     static let fineTuneStatus = NSTouchBarItem.Identifier("com.finetuneapp.FineTune.touchbar.status")
     static let fineTuneEQPreset = NSTouchBarItem.Identifier("com.finetuneapp.FineTune.touchbar.eqPreset")
+    static let fineTuneLeadingSpace = NSTouchBarItem.Identifier("com.finetuneapp.FineTune.touchbar.leadingSpace")
+    static let fineTuneTrailingSpace = NSTouchBarItem.Identifier("com.finetuneapp.FineTune.touchbar.trailingSpace")
     static let fineTuneEQPresets = NSTouchBarItem.Identifier("com.finetuneapp.FineTune.touchbar.eqPresets")
 }
 
@@ -261,6 +263,36 @@ private final class ParameterSliderView: NSView {
     }
 }
 
+/// Empty space beside the controls of a Command-summoned panel. Touching it dismisses the panel.
+private final class DismissAreaView: NSView {
+    var onTouch: (() -> Void)?
+
+    /// An intrinsic size for the same reason as `ParameterSliderView.expandedWidth`.
+    var preferredWidth: CGFloat = 0 {
+        didSet {
+            if preferredWidth != oldValue { invalidateIntrinsicContentSize() }
+        }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        allowedTouchTypes = .direct
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: preferredWidth, height: 30)
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        onTouch?()
+    }
+}
+
 /// Keeps a FineTune button in the Touch Bar's Control Strip and, when tapped, shows a panel with
 /// the EQ preset and the reverb sliders. The panel stays up while other apps are frontmost, until
 /// the user closes it.
@@ -279,19 +311,24 @@ final class TouchBarController: NSObject {
     /// Width available to the panel's items next to the collapsed Control Strip, measured on the
     /// narrowest Touch Bar (the models with a physical Esc key).
     private static let panelWidth: CGFloat = 618
+    /// The same, for a Command-summoned panel, which replaces the Control Strip.
+    private static let fullPanelWidth: CGFloat = 996
+    /// Width of the expanded slider in a Command-summoned panel; the rest is left empty.
+    private static let focusedSliderWidth: CGFloat = 360
     private static let itemSpacing: CGFloat = 8
     /// The Touch Bar never lays a button out narrower than this, whatever its fitting size.
     private static let minimumButtonWidth: CGFloat = 72
 
     /// How long Command must be held on its own before the panel appears, so ordinary shortcuts
     /// such as Command-C do not flash it.
-    private static let commandHoldDelay: TimeInterval = 0.25
+    private static let commandHoldDelay: TimeInterval = 0.15
     /// How long a panel summoned with Command stays after Command is released and the last touch.
-    private static let autoHideDelay: TimeInterval = 2
+    private static let autoHideDelay: TimeInterval = 1.5
 
     private let audioEngine: AudioEngine
     private let defaults: UserDefaults
     private let currentModifierFlags: () -> NSEvent.ModifierFlags
+    private let secondsSinceLastKeyDown: () -> TimeInterval
 
     private var isStarted = false
     private var isTerminating = false
@@ -304,6 +341,9 @@ final class TouchBarController: NSObject {
     private var modifierMonitors: [Any] = []
     private var latencyActivity: NSObjectProtocol?
     private var commandHeldSince: Date?
+    /// True when the current hold must not summon the panel (again): a key was typed, so Command
+    /// is being used for a shortcut, or the panel was already dismissed during this hold.
+    private var commandHoldIsSpent = false
     /// True while the panel is up because Command was held, rather than opened from the Control
     /// Strip. Such a panel hides itself again and is not remembered as the user's choice.
     private var isAutoShown = false
@@ -327,17 +367,23 @@ final class TouchBarController: NSObject {
     private let eqPresetsItem = NSCustomTouchBarItem(identifier: .fineTuneEQPresets)
     private let eqScrubber = NSScrubber()
     private var parameterViews: [ReverbParameter: ParameterSliderView] = [:]
+    private let leadingSpace = DismissAreaView()
+    private let trailingSpace = DismissAreaView()
 
     private let eqPresets = EQPreset.allCases
 
     init(
         audioEngine: AudioEngine,
         defaults: UserDefaults = .standard,
-        currentModifierFlags: @escaping () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags }
+        currentModifierFlags: @escaping () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags },
+        secondsSinceLastKeyDown: @escaping () -> TimeInterval = {
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        }
     ) {
         self.audioEngine = audioEngine
         self.defaults = defaults
         self.currentModifierFlags = currentModifierFlags
+        self.secondsSinceLastKeyDown = secondsSinceLastKeyDown
         super.init()
     }
 
@@ -367,9 +413,13 @@ final class TouchBarController: NSObject {
         )
 
         // The panel can be closed from its own close box, so remember what the user last chose.
-        visibilityObservation = panel.observe(\.isVisible, options: [.new]) { [weak self] _, change in
-            guard let isVisible = change.newValue else { return }
-            Task { @MainActor in self?.panelVisibilityChanged(isVisible) }
+        visibilityObservation = panel.observe(\.isVisible, options: [.new]) { [weak self] _, _ in
+            // Read the state when the hop lands rather than carrying the observed value across
+            // it: a quick hide-and-show would otherwise be handled as stale, out-of-date steps.
+            Task { @MainActor in
+                guard let self else { return }
+                self.panelVisibilityChanged(self.panel.isVisible)
+            }
         }
 
         if defaults.object(forKey: Self.panelVisibleKey) as? Bool ?? true {
@@ -420,28 +470,47 @@ final class TouchBarController: NSObject {
             autoHideDeadline = nil
             let heldSince = commandHeldSince ?? now
             commandHeldSince = heldSince
-            if !panel.isVisible, now.timeIntervalSince(heldSince) >= Self.commandHoldDelay {
+            let heldFor = now.timeIntervalSince(heldSince)
+            if secondsSinceLastKeyDown() < heldFor {
+                commandHoldIsSpent = true
+            }
+            if commandHoldIsSpent {
+                // A slow shortcut can outlast the hold delay; take the panel away again.
+                if !parameterViews.values.contains(where: \.isTracking) {
+                    dismissAutoShownPanel()
+                }
+                return
+            }
+            if !panel.isVisible, heldFor >= Self.commandHoldDelay {
                 isAutoShown = true
                 isShowingPresets = false
                 updateControls()
-                SystemTouchBar.present(panel, from: trayItem)
+                SystemTouchBar.present(panel, from: trayItem, fullWidth: true, animated: false)
             }
             return
         }
 
         commandHeldSince = nil
+        commandHoldIsSpent = false
         guard isAutoShown, panel.isVisible else { return }
         if parameterViews.values.contains(where: \.isTracking) {
             autoHideDeadline = now.addingTimeInterval(Self.autoHideDelay)
         } else if let deadline = autoHideDeadline {
             if now >= deadline {
-                autoHideDeadline = nil
-                isShowingPresets = false
-                SystemTouchBar.minimize(panel)
+                dismissAutoShownPanel()
             }
         } else {
             autoHideDeadline = now.addingTimeInterval(Self.autoHideDelay)
         }
+    }
+
+    private func dismissAutoShownPanel() {
+        guard isAutoShown, panel.isVisible else { return }
+        autoHideDeadline = nil
+        isShowingPresets = false
+        // Still holding Command must not bring it straight back.
+        commandHoldIsSpent = commandHeldSince != nil
+        SystemTouchBar.dismiss(panel)
     }
 
     /// Any touch on a Command-summoned panel restarts its countdown to hiding.
@@ -493,7 +562,7 @@ final class TouchBarController: NSObject {
             // broken state, so wait for the collapse to finish.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 guard let self, self.isStarted, !self.panel.isVisible else { return }
-                SystemTouchBar.present(self.panel, from: self.trayItem)
+                SystemTouchBar.present(self.panel, from: self.trayItem, fullWidth: self.isAutoShown, animated: !self.isAutoShown)
             }
             return
         }
@@ -538,6 +607,12 @@ final class TouchBarController: NSObject {
         eqPresetsItem.view = eqScrubber
 
         var items: Set<NSTouchBarItem> = [statusItem, eqPresetItem, eqPresetsItem]
+        for (identifier, view) in [(NSTouchBarItem.Identifier.fineTuneLeadingSpace, leadingSpace), (.fineTuneTrailingSpace, trailingSpace)] {
+            view.onTouch = { [weak self] in self?.dismissAutoShownPanel() }
+            let item = NSCustomTouchBarItem(identifier: identifier)
+            item.view = view
+            items.insert(item)
+        }
         for parameter in ReverbParameter.allCases {
             let view = ParameterSliderView(parameter: parameter)
             view.onTouchDown = { [weak self] in
@@ -612,16 +687,28 @@ final class TouchBarController: NSObject {
         let identifiers: [NSTouchBarItem.Identifier]
         if targets.isEmpty {
             isShowingPresets = false
-            identifiers = [.fineTuneStatus]
+            identifiers = isAutoShown
+                ? [.fineTuneLeadingSpace, .fineTuneStatus, .fineTuneTrailingSpace]
+                : [.fineTuneStatus]
         } else if isShowingPresets {
             identifiers = [.fineTuneEQPresets]
+        } else if isAutoShown {
+            // Centred, with empty space either side that dismisses the panel when touched.
+            identifiers = [.fineTuneLeadingSpace, .fineTuneEQPreset]
+                + ReverbParameter.allCases.map(\.identifier)
+                + [.fineTuneTrailingSpace]
         } else {
             identifiers = [.fineTuneEQPreset] + ReverbParameter.allCases.map(\.identifier)
         }
         if panel.defaultItemIdentifiers != identifiers {
             panel.defaultItemIdentifiers = identifiers
         }
-        guard !targets.isEmpty else { return }
+        guard !targets.isEmpty else {
+            let space = ((Self.fullPanelWidth - 240) / 2).rounded(.down)
+            leadingSpace.preferredWidth = space
+            trailingSpace.preferredWidth = space
+            return
+        }
 
         let applied = appliedPresetIndex
         let title = eqSettings.isEnabled ? (applied.map { eqPresets[$0].name } ?? "Custom") : "EQ Off"
@@ -638,13 +725,22 @@ final class TouchBarController: NSObject {
             (eqScrubber.itemViewForItem(at: index) as? PresetItemView)?.isApplied = index == applied
         }
 
-        // The Touch Bar drops any item that does not fit instead of shrinking it, so the expanded
-        // slider takes exactly the room the preset button and the collapsed sliders leave.
-        let collapsedCount = CGFloat(ReverbParameter.allCases.count - 1)
-        let expandedWidth = Self.panelWidth
-            - max(eqPresetButton.fittingSize.width, Self.minimumButtonWidth)
-            - collapsedCount * ParameterSliderView.collapsedWidth
-            - Self.itemSpacing * CGFloat(ReverbParameter.allCases.count)
+        // The Touch Bar drops any item that does not fit instead of shrinking it, so the widths
+        // are worked out here to add up to exactly the room there is.
+        let presetWidth = max(eqPresetButton.fittingSize.width, Self.minimumButtonWidth)
+        let collapsedWidth = CGFloat(ReverbParameter.allCases.count - 1) * ParameterSliderView.collapsedWidth
+        let expandedWidth: CGFloat
+        if isAutoShown {
+            // Preset button, three sliders and two spaces: five gaps between six items.
+            let free = Self.fullPanelWidth - presetWidth - collapsedWidth - Self.itemSpacing * 5
+            expandedWidth = min(Self.focusedSliderWidth, free - 2 * Self.minimumButtonWidth)
+            let space = ((free - expandedWidth) / 2).rounded(.down)
+            leadingSpace.preferredWidth = space
+            trailingSpace.preferredWidth = space
+        } else {
+            expandedWidth = Self.panelWidth - presetWidth - collapsedWidth
+                - Self.itemSpacing * CGFloat(ReverbParameter.allCases.count)
+        }
         for (parameter, view) in parameterViews {
             view.expandedWidth = max(120, expandedWidth.rounded(.down))
             view.isExpanded = parameter == expandedParameter

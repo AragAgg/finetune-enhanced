@@ -64,12 +64,18 @@ enum SystemTouchBar {
 
     /// Presents `touchBar` over the frontmost app's Touch Bar. It stays up across app switches
     /// until the user taps its close box or it is minimized/dismissed.
-    static func present(_ touchBar: NSTouchBar, from trayItem: NSTouchBarItem) {
+    ///
+    /// - Parameters:
+    ///   - fullWidth: Hide the Control Strip and give the bar the whole Touch Bar.
+    ///   - animated: Grow the bar out of `trayItem`. Without it the bar simply appears.
+    static func present(_ touchBar: NSTouchBar, from trayItem: NSTouchBarItem, fullWidth: Bool = false, animated: Bool = true) {
         guard isAvailable, let method = class_getClassMethod(NSTouchBar.self, presentSelector) else { return }
         showsCloseBox?(true)
         let implementation = unsafeBitCast(method_getImplementation(method), to: PresentFunction.self)
-        // Placement 0 keeps the Control Strip on screen next to the presented bar.
-        implementation(NSTouchBar.self, presentSelector, touchBar, 0, trayItem.identifier.rawValue as NSString)
+        // Placement 0 keeps the Control Strip on screen next to the presented bar; 1 replaces it.
+        // The grow animation starts from the tray item, so naming none skips it.
+        let identifier = animated ? trayItem.identifier.rawValue as NSString : nil
+        implementation(NSTouchBar.self, presentSelector, touchBar, fullWidth ? 1 : 0, identifier)
     }
 
     /// Collapses `touchBar` back into its Control Strip item.
