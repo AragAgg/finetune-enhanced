@@ -32,6 +32,28 @@ jobs:
             CODE_SIGN_IDENTITY=- \
             CODE_SIGNING_REQUIRED=NO
 
+      # Runs before the tests so a downloadable build exists even when a test fails.
+      - name: Build release app
+        run: |
+          xcodebuild build \
+            -project FineTune.xcodeproj \
+            -scheme FineTune \
+            -configuration Release \
+            -derivedDataPath .build \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO
+          # ditto keeps the symlinks and permissions inside the bundle; a plain artifact upload does not.
+          ditto -c -k --keepParent .build/Build/Products/Release/FineTune.app FineTune.app.zip
+
+      - name: Upload release app
+        uses: actions/upload-artifact@v4
+        with:
+          name: FineTune-app
+          path: FineTune.app.zip
+          retention-days: 7
+
       - name: Test
         run: |
           xcodebuild test \
