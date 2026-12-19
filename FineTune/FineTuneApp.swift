@@ -10,7 +10,16 @@ private let logger = Logger(subsystem: "com.finetuneapp.FineTune", category: "Ap
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var audioEngine: AudioEngine?
-    
+    private var touchBarController: TouchBarController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Unit tests launch the app as their host; keep them out of the user's Touch Bar.
+        guard let audioEngine, NSClassFromString("XCTestCase") == nil else { return }
+        let controller = TouchBarController(audioEngine: audioEngine)
+        controller.start()
+        touchBarController = controller
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let audioEngine = audioEngine else {
             return
