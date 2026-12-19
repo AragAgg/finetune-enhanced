@@ -285,7 +285,7 @@ final class TouchBarController: NSObject {
 
     /// How long Command must be held on its own before the panel appears, so ordinary shortcuts
     /// such as Command-C do not flash it.
-    private static let commandHoldDelay: TimeInterval = 0.35
+    private static let commandHoldDelay: TimeInterval = 0.25
     /// How long a panel summoned with Command stays after Command is released and the last touch.
     private static let autoHideDelay: TimeInterval = 2
 
@@ -300,7 +300,9 @@ final class TouchBarController: NSObject {
     private var slotTimer: Timer?
 
     // Summoning the panel by holding Command.
-    private var modifierTimer: Timer?
+    private var modifierTimer: DispatchSourceTimer?
+    private var modifierMonitors: [Any] = []
+    private var latencyActivity: NSObjectProtocol?
     private var commandHeldSince: Date?
     /// True while the panel is up because Command was held, rather than opened from the Control
     /// Strip. Such a panel hides itself again and is not remembered as the user's choice.
@@ -382,13 +384,29 @@ final class TouchBarController: NSObject {
         timer.tolerance = 0.5
         slotTimer = timer
 
-        // Polled rather than observed: watching the keyboard in other apps needs the user to grant
-        // an accessibility permission, while reading the current modifier state does not.
-        let modifierTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.pollCommandKey() }
+        // Polled rather than only observed: watching the keyboard in other apps can need an
+        // accessibility permission, while reading the current modifier state never does.
+        //
+        // macOS throttles the timers of an app with no windows on screen, which turned a short
+        // hold into a wait of more than a second. The activity and the strict timer opt out.
+        latencyActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Showing the Touch Bar panel as soon as Command is held"
+        )
+        let modifierTimer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        modifierTimer.schedule(deadline: .now(), repeating: .milliseconds(50), leeway: .milliseconds(5))
+        modifierTimer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.pollCommandKey() }
         }
-        modifierTimer.tolerance = 0.03
+        modifierTimer.resume()
         self.modifierTimer = modifierTimer
+
+        // Where the system does deliver modifier changes, react to them at once as well.
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] _ in
+            Task { @MainActor in self?.pollCommandKey() }
+        }) {
+            modifierMonitors.append(monitor)
+        }
     }
 
     /// Shows the panel while Command is held on its own, and hides it again a moment after
@@ -445,8 +463,14 @@ final class TouchBarController: NSObject {
         visibilityObservation = nil
         slotTimer?.invalidate()
         slotTimer = nil
-        modifierTimer?.invalidate()
+        modifierTimer?.cancel()
         modifierTimer = nil
+        modifierMonitors.forEach(NSEvent.removeMonitor)
+        modifierMonitors.removeAll()
+        if let latencyActivity {
+            ProcessInfo.processInfo.endActivity(latencyActivity)
+            self.latencyActivity = nil
+        }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
         SystemTouchBar.dismiss(panel)
