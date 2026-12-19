@@ -283,14 +283,29 @@ final class TouchBarController: NSObject {
     /// The Touch Bar never lays a button out narrower than this, whatever its fitting size.
     private static let minimumButtonWidth: CGFloat = 72
 
+    /// How long Command must be held on its own before the panel appears, so ordinary shortcuts
+    /// such as Command-C do not flash it.
+    private static let commandHoldDelay: TimeInterval = 0.35
+    /// How long a panel summoned with Command stays after Command is released and the last touch.
+    private static let autoHideDelay: TimeInterval = 2
+
     private let audioEngine: AudioEngine
     private let defaults: UserDefaults
+    private let currentModifierFlags: () -> NSEvent.ModifierFlags
 
     private var isStarted = false
     private var isTerminating = false
     private var refreshScheduled = false
     private var visibilityObservation: NSKeyValueObservation?
     private var slotTimer: Timer?
+
+    // Summoning the panel by holding Command.
+    private var modifierTimer: Timer?
+    private var commandHeldSince: Date?
+    /// True while the panel is up because Command was held, rather than opened from the Control
+    /// Strip. Such a panel hides itself again and is not remembered as the user's choice.
+    private var isAutoShown = false
+    private var autoHideDeadline: Date?
 
     private var isShowingPresets = false
     private var expandedParameter = ReverbParameter.mix
@@ -313,9 +328,14 @@ final class TouchBarController: NSObject {
 
     private let eqPresets = EQPreset.allCases
 
-    init(audioEngine: AudioEngine, defaults: UserDefaults = .standard) {
+    init(
+        audioEngine: AudioEngine,
+        defaults: UserDefaults = .standard,
+        currentModifierFlags: @escaping () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags }
+    ) {
         self.audioEngine = audioEngine
         self.defaults = defaults
+        self.currentModifierFlags = currentModifierFlags
         super.init()
     }
 
@@ -361,6 +381,56 @@ final class TouchBarController: NSObject {
         }
         timer.tolerance = 0.5
         slotTimer = timer
+
+        // Polled rather than observed: watching the keyboard in other apps needs the user to grant
+        // an accessibility permission, while reading the current modifier state does not.
+        let modifierTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollCommandKey() }
+        }
+        modifierTimer.tolerance = 0.03
+        self.modifierTimer = modifierTimer
+    }
+
+    /// Shows the panel while Command is held on its own, and hides it again a moment after
+    /// Command is released and the panel was last touched.
+    private func pollCommandKey() {
+        guard isStarted else { return }
+        let now = Date()
+        let flags = currentModifierFlags().intersection([.command, .shift, .option, .control])
+
+        if flags == .command {
+            autoHideDeadline = nil
+            let heldSince = commandHeldSince ?? now
+            commandHeldSince = heldSince
+            if !panel.isVisible, now.timeIntervalSince(heldSince) >= Self.commandHoldDelay {
+                isAutoShown = true
+                isShowingPresets = false
+                updateControls()
+                SystemTouchBar.present(panel, from: trayItem)
+            }
+            return
+        }
+
+        commandHeldSince = nil
+        guard isAutoShown, panel.isVisible else { return }
+        if parameterViews.values.contains(where: \.isTracking) {
+            autoHideDeadline = now.addingTimeInterval(Self.autoHideDelay)
+        } else if let deadline = autoHideDeadline {
+            if now >= deadline {
+                autoHideDeadline = nil
+                isShowingPresets = false
+                SystemTouchBar.minimize(panel)
+            }
+        } else {
+            autoHideDeadline = now.addingTimeInterval(Self.autoHideDelay)
+        }
+    }
+
+    /// Any touch on a Command-summoned panel restarts its countdown to hiding.
+    private func noteInteraction() {
+        if isAutoShown, autoHideDeadline != nil {
+            autoHideDeadline = Date().addingTimeInterval(Self.autoHideDelay)
+        }
     }
 
     private func reclaimControlStripSlot() {
@@ -375,6 +445,8 @@ final class TouchBarController: NSObject {
         visibilityObservation = nil
         slotTimer?.invalidate()
         slotTimer = nil
+        modifierTimer?.invalidate()
+        modifierTimer = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
         SystemTouchBar.dismiss(panel)
@@ -398,6 +470,15 @@ final class TouchBarController: NSObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 guard let self, self.isStarted, !self.panel.isVisible else { return }
                 SystemTouchBar.present(self.panel, from: self.trayItem)
+            }
+            return
+        }
+        // A panel summoned with Command comes and goes by itself; only what the user chose from
+        // the Control Strip or the close box is remembered.
+        if isAutoShown {
+            if !isVisible {
+                isAutoShown = false
+                autoHideDeadline = nil
             }
             return
         }
@@ -569,6 +650,7 @@ final class TouchBarController: NSObject {
 
     /// Opens the preset list scrolled to the preset that is currently applied.
     @objc private func showPresets(_ sender: Any?) {
+        noteInteraction()
         isShowingPresets = true
         updateControls()
         if let applied = appliedPresetIndex {
@@ -577,6 +659,7 @@ final class TouchBarController: NSObject {
     }
 
     private func expand(_ parameter: ReverbParameter) {
+        noteInteraction()
         guard expandedParameter != parameter else { return }
         expandedParameter = parameter
         updateControls()
@@ -596,6 +679,7 @@ final class TouchBarController: NSObject {
     }
 
     private func setValue(_ value: Double, of parameter: ReverbParameter) {
+        noteInteraction()
         let value = Float(value)
         for app in targets {
             var settings = audioEngine.getReverbSettings(for: app)
@@ -642,7 +726,16 @@ extension TouchBarController: NSScrubberDataSource, NSScrubberDelegate, NSScrubb
         }
     }
 
+    func didBeginInteracting(with scrubber: NSScrubber) {
+        noteInteraction()
+    }
+
+    func didFinishInteracting(with scrubber: NSScrubber) {
+        noteInteraction()
+    }
+
     func scrubber(_ scrubber: NSScrubber, didSelectItemAt selectedIndex: Int) {
+        noteInteraction()
         // Also reached when updateControls() syncs the selection; nothing to apply then.
         guard eqPresets.indices.contains(selectedIndex), selectedIndex != appliedPresetIndex else { return }
         let settings = eqPresets[selectedIndex].settings
